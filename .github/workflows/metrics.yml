@@ -1,0 +1,171 @@
+name: Profile stats
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  languages:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate code, language and activity statistics
+        env:
+          GH_TOKEN: ${{ secrets.METRICS_TOKEN }}
+        run: |
+          python3 <<'PY'
+          import json, os, subprocess, html
+          from collections import Counter
+
+          def api(path, paginate=False):
+              cmd = ["gh", "api", path]
+              if paginate:
+                  cmd += ["--paginate", "--slurp"]
+              result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+              return json.loads(result.stdout)
+
+          def graphql(query, variables=None):
+              payload = json.dumps({"query": query, "variables": variables or {}})
+              result = subprocess.run(["gh", "api", "graphql", "--input", "-"],
+                  input=payload, capture_output=True, text=True, check=True)
+              data = json.loads(result.stdout)
+              if data.get("errors"):
+                  raise RuntimeError("GitHub GraphQL request failed")
+              return data["data"]
+
+          viewer = graphql("{ viewer { id login } }")["viewer"]
+          query = '''query($owner: String!, $name: String!, $author: ID!, $cursor: String) {
+            repository(owner: $owner, name: $name) {
+              defaultBranchRef {
+                target {
+                  ... on Commit {
+                    history(first: 25, after: $cursor, author: {id: $author}) {
+                      nodes { oid additions deletions parents(first: 1) { totalCount } }
+                      pageInfo { hasNextPage endCursor }
+                    }
+                  }
+                }
+              }
+            }
+          }'''
+          totals = Counter()
+          added = removed = 0
+          seen = set()
+          pages = api("user/repos?affiliation=owner&per_page=100", True)
+
+          for page in pages:
+              for repo in page:
+                  if repo["fork"]:
+                      continue
+                  totals.update(api("repos/" + repo["full_name"] + "/languages"))
+                  if repo["full_name"].lower() == (viewer["login"] + "/" + viewer["login"]).lower():
+                      continue
+                  owner, name = repo["full_name"].split("/", 1)
+                  cursor = None
+                  while True:
+                      data = graphql(query, {"owner": owner, "name": name,
+                          "author": viewer["id"], "cursor": cursor})
+                      repository = data["repository"]
+                      if repository is None:
+                          raise RuntimeError("Repository unavailable during code statistics query")
+                      branch = repository["defaultBranchRef"]
+                      if not branch:
+                          break
+                      history = branch["target"]["history"]
+                      for commit in history["nodes"]:
+                          if commit["parents"]["totalCount"] > 1 or commit["oid"] in seen:
+                              continue
+                          seen.add(commit["oid"])
+                          added += commit["additions"]
+                          removed += commit["deletions"]
+                      if not history["pageInfo"]["hasNextPage"]:
+                          break
+                      cursor = history["pageInfo"]["endCursor"]
+
+          total = sum(totals.values())
+          if not total:
+              raise RuntimeError("No language data found")
+
+          ground, cream, muted, edge = "#120f0d", "#ece3d0", "#9a9084", "#2b2622"
+          palette = ["#e8452c", "#e0a526", "#ece3d0", "#2f9e94", "#5b93d1", "#d37b9b", "#97b24a"]
+          font = "'Helvetica Neue', Helvetica, Arial, 'Segoe UI', sans-serif"
+
+          items = totals.most_common(7)
+          rest = total - sum(size for _, size in items)
+          if rest > 0:
+              items.append(("Other", rest))
+          colors = ["#6f675f" if lang == "Other" else palette[i] for i, (lang, _) in enumerate(items)]
+
+          # One hundred dots, filled column by column so each language reads as a bar.
+          shares = [size / total * 100 for _, size in items]
+          counts = [int(s) for s in shares]
+          order = sorted(range(len(items)), key=lambda i: shares[i] - counts[i], reverse=True)
+          for i in order[:100 - sum(counts)]:
+              counts[i] += 1
+          for i in range(len(items)):
+              if counts[i] == 0:
+                  counts[i] = 1
+                  counts[counts.index(max(counts))] -= 1
+          owners = [i for i, n in enumerate(counts) for _ in range(n)]
+
+          dots = []
+          for k, owner in enumerate(owners):
+              cx = 50 + (k // 4) * 30.4
+              cy = 96 + (k % 4) * 30.4
+              dots.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="10" fill="{colors[owner]}"/>')
+
+          col_w = 750 / 4
+          legend = []
+          for i, (lang, size) in enumerate(items):
+              x = 40 + (i % 4) * col_w
+              y = 250 + (i // 4) * 30
+              legend.append(f'<circle cx="{x + 6:.1f}" cy="{y - 5}" r="6" fill="{colors[i]}"/>')
+              legend.append(f'<text x="{x + 20:.1f}" y="{y}" font-size="15" font-weight="700" fill="{cream}">{html.escape(lang)}</text>')
+              legend.append(f'<text x="{x + 126:.1f}" y="{y}" font-size="15" fill="{muted}">{shares[i]:.1f}%</text>')
+
+          summary = f"{added:,} lines added, {removed:,} removed. " + ", ".join(
+              f"{lang} {shares[i]:.1f}%" for i, (lang, _) in enumerate(items))
+          stats_body = (
+              f'<text x="40" y="52" font-size="20" fill="{muted}"><tspan font-weight="700" fill="{cream}">{added:,}</tspan> lines added, '
+              f'<tspan font-weight="700" fill="{cream}">{removed:,}</tspan> removed</text>\n'
+              + "\n".join(dots) + "\n" + "\n".join(legend) + "\n")
+          os.makedirs("assets", exist_ok=True)
+
+          # One card: wordmark, orb and link on top, then the language panel.
+          orb = open(".github/orb-dark-20.part", encoding="utf-8").read()
+          mono = "ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace"
+          top, mid = 92, 306
+          height = top + mid
+          mark = (
+              f'<text x="40" y="56" font-family="{mono}" font-size="28" fill="{cream}" textLength="151.2" lengthAdjust="spacing">grooving6</text>\n'
+              f'<g transform="translate(205.2 36)">\n{orb}</g>\n'
+              f'<text x="790" y="52" font-size="16" fill="{muted}" text-anchor="end">Elsewhere <tspan font-weight="700" fill="{cream}" text-decoration="underline">guns.lol/aimbob</tspan></text>\n')
+          svg = (
+              f'<svg xmlns="http://www.w3.org/2000/svg" width="830" height="{height}" viewBox="0 0 830 {height}" role="img" font-family="{font}">\n'
+              f'<title>{html.escape("grooving6. Elsewhere guns.lol/aimbob. " + summary)}</title>\n'
+              '<style>path{fill:none}</style>\n'
+              f'<rect width="830" height="{height}" fill="{ground}"/>\n'
+              + mark
+              + f'<path d="M40 {top + .5}H790" stroke="{edge}"/>\n'
+              + f'<g transform="translate(0 {top})">\n' + stats_body + '</g>\n'
+              + f'<rect x="0.5" y="0.5" width="829" height="{height - 1}" fill="none" stroke="{edge}"/>\n</svg>\n')
+          open("assets/profile.svg", "w", encoding="utf-8").write(svg)
+          PY
+
+      - name: Save statistics
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/profile.svg
+          # Fold the new card into the single commit so the history never grows.
+          # The lease makes the push fail instead of overwriting anything pushed in the meantime.
+          if ! git diff --cached --quiet; then
+            before=$(git rev-parse HEAD)
+            git commit -q --amend --no-edit
+            git push --force-with-lease="main:$before" origin HEAD:main
+          fi

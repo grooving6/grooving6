@@ -1,0 +1,1 @@
+<a href="https://guns.lol/aimbob"><img src="./assets/profile.svg" alt="grooving6. Elsewhere guns.lol/aimbob. Lines of code added and removed, and the share of each language across my repositories." width="100%"></a>
